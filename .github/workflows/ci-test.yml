@@ -6,17 +6,27 @@ on:
     paths:
       - '**.ps1'
       - '**.Tests.ps1'
+      - '**.sh'
       - '.github/workflows/ci-test.yml'
   pull_request:
     paths:
       - '**.ps1'
       - '**.Tests.ps1'
+      - '**.sh'
       - '.github/workflows/ci-test.yml'
 
 permissions:
   contents: read
 
 jobs:
+  macos-test:
+    name: macOS Shell Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run isolated macOS tests
+        run: bash tests/altered-carbon-mac.tests.sh
+
   test:
     name: Pester Tests
     runs-on: windows-latest

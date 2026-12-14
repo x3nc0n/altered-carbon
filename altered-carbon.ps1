@@ -930,20 +930,127 @@ try {
 # in this session without restarting the terminal.
 # (now handled via Update-PathFromRegistry call in orchestration block)
 
-function Set-WorkNpmRegistry {
-    $registry = 'https://packagefeedproxy.microsoft.io/npm/'
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-        throw 'npm is required to configure the Work-only 1ES package feed.'
+function Set-1ESPackageFeedProxy {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([ValidateSet('Machine', 'User')][string] $Scope = 'User')
+
+    if ($PSCmdlet.ShouldProcess("$Scope workstation package feeds", 'Configure Microsoft 1ES defaults')) {
+        . (Join-Path $PSScriptRoot 'package-feed-proxy.ps1') -Scope $Scope
+        $null = Set-1ESPackageFeedProxyConfiguration -Scope $Scope
+        if ($Scope -eq 'User') {
+            $null = Initialize-WindowsPowerShell51Repository
+            if (-not ($PSVersionTable.PSEdition -eq 'Desktop' -and $PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1)) {
+                $null = Initialize-PSModuleRepository -Work
+            }
+        }
     }
-    $currentRegistry = & npm config get registry --location=user 2>$null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the npm registry configuration.' }
-    if (($currentRegistry | Out-String).Trim().TrimEnd('/') -eq $registry.TrimEnd('/')) {
-        Write-Host '  Skipped: 1ES npm feed registry already configured.' -ForegroundColor Yellow
-        return
+}
+
+function Initialize-WindowsPowerShell51Repository {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        Write-Warning 'Windows PowerShell 5.1 repository setup is unsupported on this platform.'
+        return 'UnsupportedPlatform'
     }
-    $null = & npm config set registry $registry --location=user 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Could not configure the 1ES npm feed (npm exit code $LASTEXITCODE)." }
-    Write-Host '  Done: 1ES npm feed registry configured for the current user.' -ForegroundColor Green
+
+    $runtime = Get-Variable -Name PSVersionTable -ValueOnly
+    $currentHostIs51 = $runtime.PSEdition -eq 'Desktop' -and $runtime.PSVersion.Major -eq 5 -and $runtime.PSVersion.Minor -eq 1
+    if (-not $currentHostIs51) {
+        $systemDirectory = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+        $windowsPowerShell = Join-Path $env:SystemRoot "$systemDirectory\WindowsPowerShell\v1.0\powershell.exe"
+        if (-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf)) {
+            Write-Warning 'Windows PowerShell 5.1 is not installed; its per-user PowerShellGet store was not configured.'
+            return 'HostNotInstalled'
+        }
+    }
+
+    $context = @{
+        Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        UserProfile = [Environment]::GetFolderPath('UserProfile')
+        LocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
+        Definition = (Get-Command Initialize-PSModuleRepository -CommandType Function -ErrorAction Stop).ScriptBlock.ToString()
+    }
+    # Reuse only the repository function, never the installer script or another user's profile.
+    # The child inherits this process token; identity/profile checks precede any store access.
+    $configure = {
+        param($Context)
+        $ErrorActionPreference = 'Stop'
+        $runtime = Get-Variable -Name PSVersionTable -ValueOnly
+        if ($runtime.PSEdition -ne 'Desktop' -or $runtime.PSVersion.Major -ne 5 -or $runtime.PSVersion.Minor -ne 1) {
+            'ALTERED_CARBON_PS51:UnsupportedVersion'
+            return
+        }
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $Context.Sid) {
+            throw 'Windows PowerShell repository setup refused a different user identity.'
+        }
+        foreach ($profilePath in @(
+            @{ Expected = $Context.UserProfile; Actual = [Environment]::GetFolderPath('UserProfile'); Inherited = $env:USERPROFILE }
+            @{ Expected = $Context.LocalAppData; Actual = [Environment]::GetFolderPath('LocalApplicationData'); Inherited = $env:LOCALAPPDATA }
+        )) {
+            if ([string]::IsNullOrWhiteSpace($profilePath.Actual) -or
+                $profilePath.Actual.TrimEnd('\', '/') -ne ([string]$profilePath.Expected).TrimEnd('\', '/') -or
+                $profilePath.Actual.TrimEnd('\', '/') -ne ([string]$profilePath.Inherited).TrimEnd('\', '/')) {
+                throw 'Windows PowerShell repository setup refused mismatched user-profile paths.'
+            }
+        }
+        $module = Get-Module -Name PowerShellGet -ListAvailable |
+            Where-Object { $_.Version -ge [version]'2.0' -and $_.Version -lt [version]'3.0' } |
+            Sort-Object Version -Descending | Select-Object -First 1
+        if (-not $module) {
+            'ALTERED_CARBON_PS51:PowerShellGet2NotInstalled'
+            return
+        }
+        # PowerShellGet can otherwise bootstrap NuGet on its first repository operation.
+        # Enumerating installed providers without ForceBootstrap never opts into a download.
+        $nuget = @(Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue |
+            Where-Object { $_.Version -ge [version]'2.8.5.201' })
+        if ($nuget.Count -eq 0) {
+            'ALTERED_CARBON_PS51:NuGetProviderNotInstalled'
+            return
+        }
+        Import-Module -Name $module.Path -Force -ErrorAction Stop
+        Set-Item -Path Function:\Initialize-PSModuleRepository -Value ([scriptblock]::Create($Context.Definition)) -ErrorAction Stop
+        $null = Initialize-PSModuleRepository -Work
+        'ALTERED_CARBON_PS51:Configured'
+    }
+
+    if ($currentHostIs51) {
+        $output = @(& $configure -Context $context)
+    } else {
+        $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($context | ConvertTo-Json -Compress)))
+        $bootstrap = @'
+$ErrorActionPreference = 'Stop'
+try {
+    $context = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CONTEXT__')) | ConvertFrom-Json
+    & {
+__CONFIGURE__
+    } -Context $context
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+'@
+        $program = $bootstrap.Replace('__CONTEXT__', $payload).Replace('__CONFIGURE__', $configure.ToString())
+        $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($program))
+        $output = @(& $windowsPowerShell -NoLogo -NoProfile -NonInteractive -EncodedCommand $encodedCommand 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows PowerShell 5.1 repository setup failed (exit $LASTEXITCODE): $($output -join [Environment]::NewLine)"
+        }
+    }
+    $status = @($output | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^ALTERED_CARBON_PS51:[A-Za-z0-9]+$' })
+    if ($status.Count -ne 1) { throw 'Windows PowerShell 5.1 repository setup did not report a valid result.' }
+    $result = $status[0].Substring('ALTERED_CARBON_PS51:'.Length)
+    if ($result -eq 'Configured') {
+        Write-Verbose 'Windows PowerShell 5.1 PowerShellGet 2.x repositories configured for the current user.'
+    } elseif ($result -in @('UnsupportedVersion', 'PowerShellGet2NotInstalled', 'NuGetProviderNotInstalled')) {
+        Write-Warning "Windows PowerShell 5.1 repository setup: $result. No client or provider was installed."
+    } else {
+        throw "Unexpected Windows PowerShell 5.1 repository setup result: $result"
+    }
+    return $result
 }
 
 function Install-Agency {
@@ -1177,15 +1284,26 @@ function Initialize-PSModuleRepository {
     $repositoryName = 'azure-powershell'
     $sourceLocation = 'https://packagefeedproxy.microsoft.io/powershell/v2'
     $resourceLocation = 'https://packagefeedproxy.microsoft.io/powershell/v3/index.json'
-    $repositories = @(Get-PSRepository -ErrorAction Stop -WarningAction SilentlyContinue | Where-Object Name -EQ $repositoryName)
-    if ($repositories.Count -gt 1 -or ($repositories.Count -eq 1 -and
-        ([string]$repositories[0].SourceLocation).TrimEnd('/') -ne $sourceLocation)) {
-        throw 'The existing azure-powershell PowerShellGet registration has a different source. No settings were overwritten.'
+    # Generic NuGet feeds use the same v2 API for scripts. PowerShellGet requires
+    # distinct web URI strings; use the documented trailing-slash pattern, not a guessed script route.
+    # https://learn.microsoft.com/powershell/gallery/how-to/working-with-local-psrepositories
+    $scriptLocation = "$sourceLocation/"
+    $hasPowerShellGet = [bool](Get-Command Get-PSRepository -ErrorAction SilentlyContinue)
+    if ($hasPowerShellGet) {
+        $allRepositories = @(Get-PSRepository -ErrorAction Stop -WarningAction SilentlyContinue)
+        $repositories = @($allRepositories | Where-Object Name -EQ $repositoryName)
+        if ($repositories.Count -gt 1 -or ($repositories.Count -eq 1 -and
+            (([string]$repositories[0].SourceLocation).TrimEnd('/') -ne $sourceLocation -or
+            ($repositories[0].ScriptSourceLocation -and
+             ([string]$repositories[0].ScriptSourceLocation).TrimEnd('/') -ne $sourceLocation)))) {
+            throw 'The existing azure-powershell PowerShellGet registration has a different source. No settings were overwritten.'
+        }
     }
 
     $hasResourceGet = [bool](Get-Command Get-PSResourceRepository -ErrorAction SilentlyContinue)
     if ($hasResourceGet) {
-        $resourceRepositories = @(Get-PSResourceRepository -ErrorAction Stop -WarningAction SilentlyContinue | Where-Object Name -EQ $repositoryName)
+        $allResourceRepositories = @(Get-PSResourceRepository -ErrorAction Stop -WarningAction SilentlyContinue)
+        $resourceRepositories = @($allResourceRepositories | Where-Object Name -EQ $repositoryName)
         if ($resourceRepositories.Count -gt 1 -or ($resourceRepositories.Count -eq 1 -and
             ([string]$resourceRepositories[0].Uri).TrimEnd('/') -ne $resourceLocation)) {
             throw 'The existing azure-powershell PSResourceGet registration has a different source. No settings were overwritten.'
@@ -1195,19 +1313,65 @@ function Initialize-PSModuleRepository {
         }
     }
 
-    if ($repositories.Count -eq 0) {
-        Register-PSRepository -Name $repositoryName -SourceLocation $sourceLocation -ErrorAction Stop | Out-Null
+    if ($hasPowerShellGet) {
+        if ($repositories.Count -eq 0) {
+            Register-PSRepository -Name $repositoryName -SourceLocation $sourceLocation -ScriptSourceLocation $scriptLocation -ErrorAction Stop | Out-Null
+        } elseif ([string]$repositories[0].ScriptSourceLocation -ne $scriptLocation) {
+            Set-PSRepository -Name $repositoryName -ScriptSourceLocation $scriptLocation -ErrorAction Stop | Out-Null
+        }
+        # PSGallery is a reserved name: do not repoint it or edit the on-disk store.
+        # A nonpublic registration under that name is left alone, like any custom feed.
+        foreach ($gallery in @($allRepositories | Where-Object Name -EQ 'PSGallery')) {
+            if (@($gallery.SourceLocation, $gallery.ScriptSourceLocation | Where-Object {
+                $_ -and ([uri]$_).DnsSafeHost -in @('powershellgallery.com', 'www.powershellgallery.com')
+            }).Count -gt 0) {
+                Unregister-PSRepository -Name PSGallery -ErrorAction Stop
+            }
+        }
+    } else {
+        Write-Warning 'PowerShellGet is unavailable; its repository registration is unsupported in this shell.'
     }
     if ($hasResourceGet) {
         if ($resourceRepositories.Count -eq 0) {
-            Register-PSResourceRepository -Name $repositoryName -Uri $resourceLocation -CredentialProvider AzArtifacts -ErrorAction Stop | Out-Null
-        } elseif ([string]$resourceRepositories[0].CredentialProvider -notin @('AzArtifacts', '1')) {
-            Set-PSResourceRepository -Name $repositoryName -CredentialProvider AzArtifacts -ErrorAction Stop | Out-Null
+            $registration = @{ Name = $repositoryName; Uri = $resourceLocation; Priority = 0 }
+            # CredentialProvider is dynamic; resolving metadata needs the target arguments,
+            # but neither registration nor metadata discovery installs the provider.
+            if ((Get-Command Register-PSResourceRepository -ArgumentList @($repositoryName, $resourceLocation) -ErrorAction Stop).Parameters.ContainsKey('CredentialProvider')) {
+                $registration.CredentialProvider = 'AzArtifacts'
+            } else {
+                Write-Warning 'This PSResourceGet version lacks CredentialProvider support; configure authentication with its supported credential options if needed.'
+            }
+            Register-PSResourceRepository @registration -ErrorAction Stop | Out-Null
+        } else {
+            $updates = @{}
+            if ($resourceRepositories[0].Priority -ne 0) { $updates.Priority = 0 }
+            if ([string]$resourceRepositories[0].CredentialProvider -notin @('AzArtifacts', '1') -and
+                -not $resourceRepositories[0].CredentialInfo) {
+                if ((Get-Command Set-PSResourceRepository -ArgumentList @($repositoryName) -ErrorAction Stop).Parameters.ContainsKey('CredentialProvider')) {
+                    $updates.CredentialProvider = 'AzArtifacts'
+                } else {
+                    Write-Warning 'This PSResourceGet version lacks CredentialProvider support; existing credentials were preserved.'
+                }
+            }
+            if ($updates.Count -gt 0) {
+                Set-PSResourceRepository -Name $repositoryName @updates -ErrorAction Stop | Out-Null
+            }
+        }
+        foreach ($gallery in @($allResourceRepositories | Where-Object Name -EQ 'PSGallery')) {
+            if (([uri]$gallery.Uri).DnsSafeHost -in @('powershellgallery.com', 'www.powershellgallery.com')) {
+                Unregister-PSResourceRepository -Name PSGallery -ErrorAction Stop
+            }
         }
     } else {
         Write-Warning 'PSResourceGet is unavailable; its repository registration is unsupported in this shell.'
     }
 
+    # These are per-user client stores. Windows PowerShell/PS7 can share the
+    # PowerShellGet store, but older clients or different profiles may not; never
+    # edit their XML or bootstrap/invoke another shell to assume coverage.
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        Write-Warning 'Repository configuration covers this user and client store. Verify Windows PowerShell 5.1 and PowerShell 7 separately if they use different profiles or client versions.'
+    }
     return $repositoryName
 }
 
@@ -2034,6 +2198,8 @@ if ($Phase -eq 'Phase1') {
     # Clean up any leftover Phase 2 scheduled task from a previous run
     Remove-Phase2Task -TaskName $taskName
 
+    if ($Work.IsPresent) { Set-1ESPackageFeedProxy -Scope Machine }
+
     $phase2Skips = @($SkipPackages)
     # Spotify requires non-admin install — skip in Phase 1
     $SkipPackages += 'Spotify.Spotify'
@@ -2078,7 +2244,7 @@ if ($Phase -eq 'Phase1') {
 } elseif ($Phase -eq 'Phase2') {
     # ── Phase 2: User-space config + cleanup ─────────────────────────────────
     if ($Work.IsPresent) {
-        Set-WorkNpmRegistry
+        Set-1ESPackageFeedProxy -Scope User
         Install-Agency
     }
     Update-PathFromRegistry
