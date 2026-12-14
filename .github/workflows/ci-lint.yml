@@ -36,9 +36,11 @@ jobs:
       - name: Run PSScriptAnalyzer
         shell: pwsh
         run: |
-          $results = Invoke-ScriptAnalyzer -Path ./altered-carbon.ps1 `
-            -Settings ./PSScriptAnalyzerSettings.psd1 `
-            -Recurse -ReportSummary
+          $results = foreach ($path in @('./altered-carbon.ps1', './package-feed-proxy.ps1')) {
+            Invoke-ScriptAnalyzer -Path $path `
+              -Settings ./PSScriptAnalyzerSettings.psd1 `
+              -ReportSummary
+          }
 
           $results | Format-List RuleName, Severity, ScriptName, Line, Message
 

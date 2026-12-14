@@ -1430,7 +1430,7 @@ Describe 'Azure Artifacts Credential Provider installation' {
 
 Describe 'Module repository configuration' -Tag 'LocalAI' {
     BeforeAll {
-        function Register-PSRepository { [CmdletBinding()] param($Name, $SourceLocation, $InstallationPolicy, [switch]$Default) }
+        function Register-PSRepository { [CmdletBinding()] param($Name, $SourceLocation, $ScriptSourceLocation, $InstallationPolicy, [switch]$Default) }
         function Get-PSResourceRepository { [CmdletBinding()] param($Name) }
         function Register-PSResourceRepository { [CmdletBinding()] param($Name, $Uri, [switch]$Trusted, $Priority, $CredentialProvider) }
         function Set-PSResourceRepository { [CmdletBinding()] param($Name, $Uri, [switch]$Trusted, $Priority, $CredentialProvider) }
@@ -1440,7 +1440,7 @@ Describe 'Module repository configuration' -Tag 'LocalAI' {
         function Install-PSResource { [CmdletBinding()] param($Name, $Repository, $Scope, [switch]$AcceptLicense) }
         if (-not (Get-Command Get-PSRepository -ErrorAction SilentlyContinue)) {
             function Get-PSRepository { param($Name) }
-            function Set-PSRepository { param($Name, $InstallationPolicy) }
+            function Set-PSRepository { param($Name, $InstallationPolicy, $ScriptSourceLocation) }
             function Unregister-PSRepository { param($Name) }
             function Find-Module { param($Name, $Repository) }
             function Save-Module { param($Name, $Repository, $Path, [switch]$Force, [switch]$AcceptLicense) }
@@ -1604,13 +1604,22 @@ Describe 'Module repository configuration' -Tag 'LocalAI' {
             $script:testRepositories = @([pscustomobject]@{ Name = 'Contoso.Modules'; SourceLocation = 'https://modules.example.test/v2'; InstallationPolicy = 'Untrusted' })
             $script:testResourceRepositories = @()
             Mock Get-Command { [pscustomobject]@{ Name = 'Get-PSResourceRepository' } } -ParameterFilter { $Name -eq 'Get-PSResourceRepository' }
+            Mock Get-Command { [pscustomobject]@{ Name = 'Get-PSRepository' } } -ParameterFilter { $Name -eq 'Get-PSRepository' }
+            Mock Get-Command { [pscustomobject]@{ Parameters = @{ CredentialProvider = $true } } } -ParameterFilter {
+                $Name -in @('Register-PSResourceRepository', 'Set-PSResourceRepository')
+            }
             Mock Get-PSRepository { $script:testRepositories }
             Mock Get-PSResourceRepository { $script:testResourceRepositories }
             Mock Register-PSRepository {
-                $script:testRepositories += [pscustomobject]@{ Name = $Name; SourceLocation = $SourceLocation; InstallationPolicy = 'Untrusted' }
+                $script:testRepositories += [pscustomobject]@{ Name = $Name; SourceLocation = $SourceLocation; ScriptSourceLocation = $ScriptSourceLocation; InstallationPolicy = 'Untrusted' }
             }
             Mock Register-PSResourceRepository {
-                $script:testResourceRepositories += [pscustomobject]@{ Name = $Name; Uri = $Uri; Trusted = $false; Priority = 37; CredentialProvider = $CredentialProvider }
+                $script:testResourceRepositories += [pscustomobject]@{ Name = $Name; Uri = $Uri; Trusted = $false; Priority = $Priority; CredentialProvider = $CredentialProvider }
+            }
+            Mock Set-PSResourceRepository {
+                $repository = $script:testResourceRepositories | Where-Object Name -EQ $Name
+                if ($null -ne $Priority) { $repository.Priority = $Priority }
+                if ($CredentialProvider) { $repository.CredentialProvider = $CredentialProvider }
             }
         }
 
@@ -1632,10 +1641,11 @@ Describe 'Module repository configuration' -Tag 'LocalAI' {
             Should -Invoke Save-PSResource -Times 0
             Should -Invoke Install-PSResource -Times 0
             Should -Invoke Register-PSRepository -Times 1 -Exactly -ParameterFilter {
-                $Name -eq 'azure-powershell' -and $SourceLocation -eq 'https://packagefeedproxy.microsoft.io/powershell/v2' -and -not $InstallationPolicy -and -not $Default
+                $Name -eq 'azure-powershell' -and $SourceLocation -eq 'https://packagefeedproxy.microsoft.io/powershell/v2' -and
+                $ScriptSourceLocation -eq 'https://packagefeedproxy.microsoft.io/powershell/v2/' -and -not $InstallationPolicy -and -not $Default
             }
             Should -Invoke Register-PSResourceRepository -Times 1 -Exactly -ParameterFilter {
-                $Name -eq 'azure-powershell' -and $Uri -eq 'https://packagefeedproxy.microsoft.io/powershell/v3/index.json' -and $CredentialProvider -eq 'AzArtifacts' -and -not $Trusted -and -not $Priority
+                $Name -eq 'azure-powershell' -and $Uri -eq 'https://packagefeedproxy.microsoft.io/powershell/v3/index.json' -and $CredentialProvider -eq 'AzArtifacts' -and -not $Trusted -and $Priority -eq 0
             }
             Should -Invoke Set-PSRepository -Times 0
             Should -Invoke Set-PSResourceRepository -Times 0
@@ -1645,9 +1655,9 @@ Describe 'Module repository configuration' -Tag 'LocalAI' {
             $script:testRepositories[0].InstallationPolicy | Should -Be 'Untrusted'
         }
 
-        It 'preserves matching registrations including trust and priority' {
+        It 'preserves matching registrations and custom feeds while prioritizing the managed proxy' {
             $script:testRepositories = @([pscustomobject]@{
-                Name = 'azure-powershell'; SourceLocation = 'https://packagefeedproxy.microsoft.io/powershell/v2/'; InstallationPolicy = 'Untrusted'
+                Name = 'azure-powershell'; SourceLocation = 'https://packagefeedproxy.microsoft.io/powershell/v2/'; ScriptSourceLocation = 'https://packagefeedproxy.microsoft.io/powershell/v2/'; InstallationPolicy = 'Untrusted'
             }; [pscustomobject]@{
                 Name = 'PSGallery'; SourceLocation = 'https://modules.example.test/gallery'; InstallationPolicy = 'Untrusted'
             })
@@ -1660,17 +1670,20 @@ Describe 'Module repository configuration' -Tag 'LocalAI' {
             Should -Invoke Register-PSRepository -Times 0
             Should -Invoke Register-PSResourceRepository -Times 0
             Should -Invoke Set-PSRepository -Times 0
-            Should -Invoke Set-PSResourceRepository -Times 0
+            Should -Invoke Set-PSResourceRepository -Times 1 -Exactly -ParameterFilter {
+                $Name -eq 'azure-powershell' -and $Priority -eq 0 -and
+                -not $PSBoundParameters.ContainsKey('Trusted') -and -not $PSBoundParameters.ContainsKey('CredentialProvider')
+            }
             Should -Invoke Unregister-PSRepository -Times 0
             Should -Invoke Unregister-PSResourceRepository -Times 0
             $script:testRepositories[0].InstallationPolicy | Should -Be 'Untrusted'
             $script:testRepositories[1].Name | Should -Be 'PSGallery'
             $script:testResourceRepositories[0].Trusted | Should -BeFalse
-            $script:testResourceRepositories[0].Priority | Should -Be 37
+            $script:testResourceRepositories[0].Priority | Should -Be 0
             $script:testResourceRepositories[1].Priority | Should -Be 42
         }
 
-        It 'enables a missing or None provider without changing existing URI trust or priority' -TestCases @(
+        It 'enables a missing or None provider and priority without changing existing URI or trust' -TestCases @(
             @{ ExistingProvider = $null }
             @{ ExistingProvider = 'None' }
         ) {
@@ -1682,11 +1695,11 @@ Describe 'Module repository configuration' -Tag 'LocalAI' {
             Invoke-RepositorySetup | Should -Be 'azure-powershell'
             Should -Invoke Set-PSResourceRepository -Times 1 -Exactly -ParameterFilter {
                 $Name -eq 'azure-powershell' -and $CredentialProvider -eq 'AzArtifacts' -and
-                -not $PSBoundParameters.ContainsKey('Uri') -and -not $PSBoundParameters.ContainsKey('Trusted') -and -not $PSBoundParameters.ContainsKey('Priority')
+                -not $PSBoundParameters.ContainsKey('Uri') -and -not $PSBoundParameters.ContainsKey('Trusted') -and $Priority -eq 0
             }
             $script:testResourceRepositories[0].Uri | Should -Be 'https://packagefeedproxy.microsoft.io/powershell/v3/index.json'
             $script:testResourceRepositories[0].Trusted | Should -BeFalse
-            $script:testResourceRepositories[0].Priority | Should -Be 37
+            $script:testResourceRepositories[0].Priority | Should -Be 0
         }
 
         It 'preserves an unrecognized existing credential provider rather than replacing it' {
@@ -2000,7 +2013,7 @@ Describe 'Fresh Windows Terminal configuration' {
     }
 }
 
-Describe 'Work-only npm registry and Agency' -Tag 'WorkTools' {
+Describe 'Work-only package feeds and Agency' -Tag 'WorkTools' {
     BeforeAll {
         function npm { param([Parameter(ValueFromRemainingArguments)] [string[]]$Arguments) throw 'Unmocked npm invocation' }
         function pwsh { param([Parameter(ValueFromRemainingArguments)] [string[]]$Arguments) throw 'Unmocked installer invocation' }
@@ -2008,7 +2021,8 @@ Describe 'Work-only npm registry and Agency' -Tag 'WorkTools' {
         $workGuard = $ast.FindAll({ param($node)
             $node -is [System.Management.Automation.Language.IfStatementAst] -and
             $node.Clauses[0].Item1.Extent.Text -eq '$Work.IsPresent' -and
-            $node.Extent.Text -match '\bSet-WorkNpmRegistry\b'
+            $node.Extent.Text -match '\bSet-1ESPackageFeedProxy\b' -and
+            $node.Extent.Text -notmatch '\bScope Machine\b'
         }, $true)
         $workGuard.Count | Should -Be 1
         $runWorkGuard = [scriptblock]::Create($workGuard.Extent.Text)
@@ -2020,6 +2034,7 @@ Describe 'Work-only npm registry and Agency' -Tag 'WorkTools' {
         $script:npmWriteStatus = 0
         $script:agencyInstalled = $false
         Mock Write-Host {}
+        Mock Set-1ESPackageFeedProxy {}
         Mock Get-Command { [pscustomobject]@{ Name = 'npm' } } -ParameterFilter { $Name -eq 'npm' }
         Mock Get-Command {
             if ($script:agencyInstalled) { [pscustomobject]@{ Name = 'agency' } }
@@ -2050,27 +2065,28 @@ Describe 'Work-only npm registry and Agency' -Tag 'WorkTools' {
         $workGuard.Extent.EndOffset | Should -BeLessThan $phase2Clause[0].Item2.Extent.EndOffset
         $calls = $ast.FindAll({ param($node)
             $node -is [System.Management.Automation.Language.CommandAst] -and
-            $node.GetCommandName() -in @('Set-WorkNpmRegistry', 'Install-Agency')
+            $node.GetCommandName() -in @('Set-1ESPackageFeedProxy', 'Install-Agency') -and
+            $node.Extent.Text -notmatch '\bScope Machine\b'
         }, $true)
         $calls.Count | Should -Be 2
         foreach ($call in $calls) {
             $call.Extent.StartOffset | Should -BeGreaterThan $workGuard.Extent.StartOffset
             $call.Extent.EndOffset | Should -BeLessThan $workGuard.Extent.EndOffset
         }
-        Mock Set-WorkNpmRegistry {}
+        Mock Set-1ESPackageFeedProxy {}
         Mock Install-Agency {}
         $Work = [switch]$false
         & $runWorkGuard
-        Should -Invoke Set-WorkNpmRegistry -Times 0 -Exactly
+        Should -Invoke Set-1ESPackageFeedProxy -Times 0 -Exactly
         Should -Invoke Install-Agency -Times 0 -Exactly
         $Work = [switch]$true
         & $runWorkGuard
-        Should -Invoke Set-WorkNpmRegistry -Times 1 -Exactly
+        Should -Invoke Set-1ESPackageFeedProxy -Times 1 -Exactly
         Should -Invoke Install-Agency -Times 1 -Exactly
     }
 
     It 'does not start Agency after registry configuration fails' {
-        Mock Set-WorkNpmRegistry { throw 'Registry unavailable' }
+        Mock Set-1ESPackageFeedProxy { throw 'Registry unavailable' }
         Mock Install-Agency {}
         $Work = [switch]$true
         { & $runWorkGuard } | Should -Throw '*Registry unavailable*'
@@ -2078,56 +2094,10 @@ Describe 'Work-only npm registry and Agency' -Tag 'WorkTools' {
     }
 
     It 'propagates Agency failure from the Work orchestration' {
-        Mock Set-WorkNpmRegistry {}
+        Mock Set-1ESPackageFeedProxy {}
         Mock Install-Agency { throw 'Installer denied' }
         $Work = [switch]$true
         { & $runWorkGuard } | Should -Throw '*Installer denied*'
-    }
-
-    It 'sets only the current-user npm registry and is idempotent on a second run' {
-        Set-WorkNpmRegistry
-        Set-WorkNpmRegistry
-        Should -Invoke npm -Times 2 -Exactly -ParameterFilter {
-            ($Arguments -join ' ') -eq 'config get registry --location=user'
-        }
-        Should -Invoke npm -Times 1 -Exactly -ParameterFilter {
-            ($Arguments -join ' ') -eq 'config set registry https://packagefeedproxy.microsoft.io/npm/ --location=user'
-        }
-        Should -Invoke npm -Times 3 -Exactly
-    }
-
-    It 'accepts an existing registry without a trailing slash' {
-        $script:npmRegistry = " https://packagefeedproxy.microsoft.io/npm `n"
-        Set-WorkNpmRegistry
-        Should -Invoke npm -Times 1 -Exactly
-        Should -Invoke Write-Host -Times 1 -ParameterFilter { $Object -like '*already configured*' }
-    }
-
-    It 'fails before invoking npm when it is missing' {
-        Mock Get-Command { $null } -ParameterFilter { $Name -eq 'npm' }
-        { Set-WorkNpmRegistry } | Should -Throw '*npm is required*'
-        Should -Invoke npm -Times 0 -Exactly
-    }
-
-    It 'fails a nonzero registry read without attempting a write' {
-        $script:npmReadStatus = 17
-        { Set-WorkNpmRegistry } | Should -Throw '*Could not read the npm registry*'
-        Should -Invoke npm -Times 1 -Exactly
-        Should -Invoke Write-Host -Times 0 -ParameterFilter { $Object -like '*Done:*' }
-    }
-
-    It 'does not accept an apparently matching registry from a failed read' {
-        $script:npmRegistry = 'https://packagefeedproxy.microsoft.io/npm/'
-        $script:npmReadStatus = 17
-        { Set-WorkNpmRegistry } | Should -Throw '*Could not read the npm registry*'
-        Should -Invoke Write-Host -Times 0
-    }
-
-    It 'fails a nonzero registry write without reporting success' {
-        $script:npmWriteStatus = 23
-        { Set-WorkNpmRegistry } | Should -Throw '*Could not configure the 1ES npm feed*npm exit code 23*'
-        Should -Invoke npm -Times 2 -Exactly
-        Should -Invoke Write-Host -Times 0
     }
 
     It 'skips Agency when its command already exists' {

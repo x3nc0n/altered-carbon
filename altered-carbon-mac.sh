@@ -18,6 +18,7 @@ OMP_THEME="night-owl"
 NERD_FONT="CodeNewRoman"
 SKIP_PACKAGES=()
 EXTRA_PACKAGES=()
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 
@@ -243,26 +244,16 @@ ensure_cask() {
     fi
 }
 
-configure_work_npm_registry() {
-    local registry="https://packagefeedproxy.microsoft.io/npm/"
-    local current_registry=""
-    if ! command -v npm &>/dev/null; then
-        fail "npm is required to configure the Work-only 1ES package feed."
+configure_work_package_feeds() {
+    if ! command -v pwsh &>/dev/null; then
+        fail "PowerShell 7 is required to configure the Work-only 1ES package feeds."
         return 1
     fi
-    if ! current_registry="$(npm config get registry --location=user 2>/dev/null)"; then
-        fail "Could not read the npm registry configuration."
+    if ! pwsh -NoProfile -NonInteractive -File "$SCRIPT_DIR/package-feed-proxy.ps1" -Configure -Scope User; then
+        fail "Could not configure all 1ES package feeds. Review the per-client failures and rerun --work."
         return 1
     fi
-    if [[ "${current_registry%/}" == "${registry%/}" ]]; then
-        skip "1ES npm feed registry already configured."
-        return 0
-    fi
-    if ! npm config set registry "$registry" --location=user; then
-        fail "Could not configure the 1ES npm feed."
-        return 1
-    fi
-    ok "1ES npm feed registry configured for the current user."
+    export COREPACK_NPM_REGISTRY="https://packagefeedproxy.microsoft.io/npm/"
 }
 
 install_agency() {
@@ -588,7 +579,7 @@ echo ""
 if [[ "$MODE" == "work" ]]; then
     info "Installing work-only packages..."
     echo ""
-    configure_work_npm_registry || exit 1
+    configure_work_package_feeds || exit 1
     install_agency || exit 1
     echo ""
 fi
@@ -723,14 +714,25 @@ if ($env:ALTERED_CARBON_MODULE_MODE -ne "work") {
     $repositoryName = "azure-powershell"
     $sourceLocation = "https://packagefeedproxy.microsoft.io/powershell/v2"
     $resourceLocation = "https://packagefeedproxy.microsoft.io/powershell/v3/index.json"
-    $repositories = @(Get-PSRepository -ErrorAction Stop -WarningAction SilentlyContinue | Where-Object Name -EQ $repositoryName)
-    if ($repositories.Count -gt 1 -or ($repositories.Count -eq 1 -and
-        ([string]$repositories[0].SourceLocation).TrimEnd("/") -ne $sourceLocation)) {
-        throw "The existing azure-powershell PowerShellGet registration has a different source. No settings were overwritten."
+    # Documented generic NuGet script discovery uses the same v2 feed with a
+    # trailing-slash distinction, not an invented /items/psscript route.
+    # https://learn.microsoft.com/powershell/gallery/how-to/working-with-local-psrepositories
+    $scriptLocation = "$sourceLocation/"
+    $hasPowerShellGet = [bool](Get-Command Get-PSRepository -ErrorAction SilentlyContinue)
+    if ($hasPowerShellGet) {
+        $allRepositories = @(Get-PSRepository -ErrorAction Stop -WarningAction SilentlyContinue)
+        $repositories = @($allRepositories | Where-Object Name -EQ $repositoryName)
+        if ($repositories.Count -gt 1 -or ($repositories.Count -eq 1 -and
+            (([string]$repositories[0].SourceLocation).TrimEnd("/") -ne $sourceLocation -or
+            ($repositories[0].ScriptSourceLocation -and
+             ([string]$repositories[0].ScriptSourceLocation).TrimEnd("/") -ne $sourceLocation)))) {
+            throw "The existing azure-powershell PowerShellGet registration has a different source. No settings were overwritten."
+        }
     }
     $hasResourceGet = [bool](Get-Command Get-PSResourceRepository -ErrorAction SilentlyContinue)
     if ($hasResourceGet) {
-        $resourceRepositories = @(Get-PSResourceRepository -ErrorAction Stop -WarningAction SilentlyContinue | Where-Object Name -EQ $repositoryName)
+        $allResourceRepositories = @(Get-PSResourceRepository -ErrorAction Stop -WarningAction SilentlyContinue)
+        $resourceRepositories = @($allResourceRepositories | Where-Object Name -EQ $repositoryName)
         if ($resourceRepositories.Count -gt 1 -or ($resourceRepositories.Count -eq 1 -and
             ([string]$resourceRepositories[0].Uri).TrimEnd("/") -ne $resourceLocation)) {
             throw "The existing azure-powershell PSResourceGet registration has a different source. No settings were overwritten."
@@ -739,14 +741,52 @@ if ($env:ALTERED_CARBON_MODULE_MODE -ne "work") {
             throw "The existing azure-powershell credential provider is unsupported. Its settings were preserved."
         }
     }
-    if ($repositories.Count -eq 0) {
-        Register-PSRepository -Name $repositoryName -SourceLocation $sourceLocation -ErrorAction Stop | Out-Null
+    if ($hasPowerShellGet) {
+        if ($repositories.Count -eq 0) {
+            Register-PSRepository -Name $repositoryName -SourceLocation $sourceLocation -ScriptSourceLocation $scriptLocation -ErrorAction Stop | Out-Null
+        } elseif ([string]$repositories[0].ScriptSourceLocation -ne $scriptLocation) {
+            Set-PSRepository -Name $repositoryName -ScriptSourceLocation $scriptLocation -ErrorAction Stop | Out-Null
+        }
+        # PSGallery is reserved; remove only its public registration with supported cmdlets.
+        foreach ($gallery in @($allRepositories | Where-Object Name -EQ "PSGallery")) {
+            if (@($gallery.SourceLocation, $gallery.ScriptSourceLocation | Where-Object {
+                $_ -and ([uri]$_).DnsSafeHost -in @("powershellgallery.com", "www.powershellgallery.com")
+            }).Count -gt 0) {
+                Unregister-PSRepository -Name PSGallery -ErrorAction Stop
+            }
+        }
+    } else {
+        [Console]::Error.WriteLine("PowerShellGet is unavailable; its repository registration is unsupported in this shell.")
     }
     if ($hasResourceGet) {
         if ($resourceRepositories.Count -eq 0) {
-            Register-PSResourceRepository -Name $repositoryName -Uri $resourceLocation -CredentialProvider AzArtifacts -ErrorAction Stop | Out-Null
-        } elseif ([string]$resourceRepositories[0].CredentialProvider -notin @("AzArtifacts", "1")) {
-            Set-PSResourceRepository -Name $repositoryName -CredentialProvider AzArtifacts -ErrorAction Stop | Out-Null
+            $registration = @{ Name = $repositoryName; Uri = $resourceLocation; Priority = 0 }
+            # Resolve the dynamic parameter for this target without installing the provider.
+            if ((Get-Command Register-PSResourceRepository -ArgumentList @($repositoryName, $resourceLocation) -ErrorAction Stop).Parameters.ContainsKey("CredentialProvider")) {
+                $registration.CredentialProvider = "AzArtifacts"
+            } else {
+                [Console]::Error.WriteLine("This PSResourceGet version lacks CredentialProvider support; configure authentication with its supported credential options if needed.")
+            }
+            Register-PSResourceRepository @registration -ErrorAction Stop | Out-Null
+        } else {
+            $updates = @{}
+            if ($resourceRepositories[0].Priority -ne 0) { $updates.Priority = 0 }
+            if ([string]$resourceRepositories[0].CredentialProvider -notin @("AzArtifacts", "1") -and
+                -not $resourceRepositories[0].CredentialInfo) {
+                if ((Get-Command Set-PSResourceRepository -ArgumentList @($repositoryName) -ErrorAction Stop).Parameters.ContainsKey("CredentialProvider")) {
+                    $updates.CredentialProvider = "AzArtifacts"
+                } else {
+                    [Console]::Error.WriteLine("This PSResourceGet version lacks CredentialProvider support; existing credentials were preserved.")
+                }
+            }
+            if ($updates.Count -gt 0) {
+                Set-PSResourceRepository -Name $repositoryName @updates -ErrorAction Stop | Out-Null
+            }
+        }
+        foreach ($gallery in @($allResourceRepositories | Where-Object Name -EQ "PSGallery")) {
+            if (([uri]$gallery.Uri).DnsSafeHost -in @("powershellgallery.com", "www.powershellgallery.com")) {
+                Unregister-PSResourceRepository -Name PSGallery -ErrorAction Stop
+            }
         }
     } else {
         [Console]::Error.WriteLine("PSResourceGet is unavailable; its repository registration is unsupported in this shell.")

@@ -4,7 +4,7 @@ set -euo pipefail
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TESTS_DIR/.." && pwd)"
 SOURCE_SCRIPT="$REPO_ROOT/altered-carbon-mac.sh"
-PYTHON="${PYTHON:-python3}"
+PYTHON="$(command -v "${PYTHON:-python3}")"
 export PYTHONUTF8=1
 TEST_SANDBOX_ROOT="$TESTS_DIR/.sandbox/altered-carbon-mac-tests.$$"
 APP_SYSTEM_DIR="$TEST_SANDBOX_ROOT/system-applications"
@@ -510,6 +510,7 @@ PY
     gh() { fail_test "installation must not invoke gh subcommands: $*"; }
     npm() { fail_test "core installation must not install npm packages: $*"; }
     copilot() { fail_test "installation must not invoke standalone Copilot: $*"; }
+    install_foundry_local() { EVENTS+=("foundry:install"); }
 
     eval "$install_source" >"$TEST_SANDBOX_ROOT/install-output"
 
@@ -620,23 +621,21 @@ PY
 }
 
 mock_work_tools() {
-    NPM_AVAILABLE=1
-    NPM_READ_STATUS=0
-    NPM_WRITE_STATUS=0
+    PWSH_AVAILABLE=1
+    FEED_STATUS=0
+    SCRIPT_DIR="$REPO_ROOT"
     AGENCY_AVAILABLE=0
     AGENCY_INSTALL_VISIBLE=0
     CURL_STATUS=0
     INSTALLER_STATUS=0
     WORK_CALLS_FILE="$TEST_SANDBOX_ROOT/work-calls"
-    REGISTRY_FILE="$TEST_SANDBOX_ROOT/npm-registry"
     AGENCY_MARKER="$TEST_SANDBOX_ROOT/agency-installed"
     : >"$WORK_CALLS_FILE"
-    printf '%s\n' 'https://registry.npmjs.org/' >"$REGISTRY_FILE"
 
     command() {
         if [[ "${1:-}" == "-v" ]]; then
             case "${2:-}" in
-                npm) [[ "$NPM_AVAILABLE" -eq 1 ]] ;;
+                pwsh) [[ "$PWSH_AVAILABLE" -eq 1 ]] ;;
                 agency) [[ "$AGENCY_AVAILABLE" -eq 1 || -f "$AGENCY_MARKER" ]] ;;
                 *) fail_test "Unexpected command probe: $*" ;;
             esac
@@ -644,23 +643,10 @@ mock_work_tools() {
             fail_test "Unexpected command invocation: $*"
         fi
     }
-    npm() {
-        printf 'npm %s\n' "$*" >>"$WORK_CALLS_FILE"
-        case "$*" in
-            "config get registry --location=user")
-                local registry
-                IFS= read -r registry <"$REGISTRY_FILE"
-                printf '%s\n' "$registry"
-                return "$NPM_READ_STATUS"
-                ;;
-            "config set registry https://packagefeedproxy.microsoft.io/npm/ --location=user")
-                if [[ "$NPM_WRITE_STATUS" -eq 0 ]]; then
-                    printf '%s\n' "$4" >"$REGISTRY_FILE"
-                fi
-                return "$NPM_WRITE_STATUS"
-                ;;
-            *) fail_test "Unexpected npm invocation: $*" ;;
-        esac
+    pwsh() {
+        [[ "$*" == "-NoProfile -NonInteractive -File $REPO_ROOT/package-feed-proxy.ps1 -Configure -Scope User" ]] || fail_test "Unexpected feed configuration invocation"
+        printf 'feeds\n' >>"$WORK_CALLS_FILE"
+        return "$FEED_STATUS"
     }
     curl() {
         printf 'curl %s\n' "$*" >>"$WORK_CALLS_FILE"
@@ -692,7 +678,7 @@ from pathlib import Path
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
 start = text.index("# ── Work-Only Packages")
 end = text.index("# ── Extra Packages", start)
-for name in ("configure_work_npm_registry", "install_agency"):
+for name in ("configure_work_package_feeds", "install_agency"):
     calls = re.findall(r"(?m)^[ \t]*" + name + r"(?=\s|$)[^\n]*", text)
     assert len(calls) == 1, name + " must have exactly one invocation"
     assert re.search(r"\|\|\s+exit 1\s*$", calls[0]), name + " must propagate failure"
@@ -705,93 +691,126 @@ PY
 test_work_stage_skips_personal_and_runs_work_in_order() {
     mock_work_tools
     load_work_stage
-    configure_work_npm_registry() { printf 'registry\n' >>"$WORK_CALLS_FILE"; }
+    configure_work_package_feeds() { printf 'feeds\n' >>"$WORK_CALLS_FILE"; }
     install_agency() { printf 'agency\n' >>"$WORK_CALLS_FILE"; }
     local MODE="personal"
     eval "$WORK_STAGE" >"$TEST_SANDBOX_ROOT/work-output"
     assert_work_calls ""
     MODE="work"
     eval "$WORK_STAGE" >"$TEST_SANDBOX_ROOT/work-output"
-    assert_work_calls $'registry\nagency'
+    assert_work_calls $'feeds\nagency'
 }
 
-test_work_stage_stops_before_agency_when_registry_fails() {
+test_work_stage_stops_before_agency_when_feed_configuration_fails() {
     mock_work_tools
     load_work_stage
     local MODE="work" status
-    NPM_READ_STATUS=17
+    FEED_STATUS=17
     if ( eval "$WORK_STAGE" ) >"$TEST_SANDBOX_ROOT/work-output"; then status=0; else status=$?; fi
-    assert_status 1 "$status" "Work stage must propagate registry failure"
-    assert_work_calls "npm config get registry --location=user"
+    assert_status 1 "$status" "Work stage must propagate package-feed configuration failure"
+    assert_work_calls "feeds"
 }
 
 test_work_stage_propagates_agency_failure() {
     mock_work_tools
     load_work_stage
     local MODE="work" status
-    printf '%s\n' 'https://packagefeedproxy.microsoft.io/npm/' >"$REGISTRY_FILE"
     INSTALLER_STATUS=23
     if ( eval "$WORK_STAGE" ) >"$TEST_SANDBOX_ROOT/work-output"; then status=0; else status=$?; fi
     assert_status 1 "$status" "Work stage must propagate installer failure"
 }
 
-test_work_registry_sets_user_registry_and_second_run_skips() {
+test_work_feeds_require_pwsh_and_propagate_configuration_failure() {
     mock_work_tools
-    configure_work_npm_registry
-    configure_work_npm_registry
-    assert_work_calls $'npm config get registry --location=user\nnpm config set registry https://packagefeedproxy.microsoft.io/npm/ --location=user\nnpm config get registry --location=user'
-    assert_array_contains "ok:1ES npm feed registry configured for the current user." EVENTS "Registry update must report success"
-    assert_array_contains "skip:1ES npm feed registry already configured." EVENTS "Repeated registry setup must skip the write"
-}
-
-test_work_registry_accepts_existing_registry_without_trailing_slash() {
-    mock_work_tools
-    printf '%s\n' 'https://packagefeedproxy.microsoft.io/npm' >"$REGISTRY_FILE"
-    configure_work_npm_registry
-    assert_work_calls "npm config get registry --location=user"
-    assert_array_contains "skip:1ES npm feed registry already configured." EVENTS "Equivalent registry must skip"
-}
-
-test_work_registry_fails_when_npm_is_missing() {
-    mock_work_tools
-    NPM_AVAILABLE=0
+    PWSH_AVAILABLE=0
     local status
-    if configure_work_npm_registry; then status=0; else status=$?; fi
-    assert_status 1 "$status" "Missing npm must fail"
+    if configure_work_package_feeds; then status=0; else status=$?; fi
+    assert_status 1 "$status" "Missing PowerShell must explain the configuration prerequisite"
     assert_work_calls ""
-    assert_array_contains "fail:npm is required to configure the Work-only 1ES package feed." EVENTS "Missing npm must explain failure"
+    PWSH_AVAILABLE=1
+    FEED_STATUS=17
+    if configure_work_package_feeds; then status=0; else status=$?; fi
+    assert_status 1 "$status" "Individual feed failures must stop Work setup"
+    assert_work_calls "feeds"
 }
 
-test_work_registry_read_failure_does_not_write() {
-    mock_work_tools
-    NPM_READ_STATUS=17
-    local status
-    if configure_work_npm_registry; then status=0; else status=$?; fi
-    assert_status 1 "$status" "Nonzero registry read must fail"
-    assert_work_calls "npm config get registry --location=user"
-    assert_array_contains "fail:Could not read the npm registry configuration." EVENTS "Registry read failure must be reported"
-}
+test_mac_feed_files_are_valid_preserved_and_idempotent_without_clients() {
+    if ! command -v pwsh >/dev/null; then
+        printf 'skip - shared configuration integration requires pwsh\n'
+        return 0
+    fi
+    "$PYTHON" - "$REPO_ROOT" <<'PY'
+import atexit
+import configparser
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
-test_work_registry_rejects_matching_output_from_failed_read() {
-    mock_work_tools
-    NPM_READ_STATUS=17
-    printf '%s\n' 'https://packagefeedproxy.microsoft.io/npm/' >"$REGISTRY_FILE"
-    local status
-    if configure_work_npm_registry; then status=0; else status=$?; fi
-    assert_status 1 "$status" "Matching output must not mask failed npm command"
-    assert_eq "1" "${#EVENTS[@]}" "Failed read must not report success or skip"
-    assert_array_contains "fail:Could not read the npm registry configuration." EVENTS "Registry read failure must be reported"
+repo = Path(sys.argv[1])
+temporary = tempfile.TemporaryDirectory(prefix="altered-carbon-feed-test-")
+atexit.register(temporary.cleanup)
+home = Path(temporary.name)
+xdg = home / ".config"
+engine_cache = home / ".cache/powershell"
+(xdg / "pip").mkdir(parents=True)
+(xdg / "pip/pip.conf").write_text("[global]\ntimeout = 41\nindex-url = https://pypi.org/simple/\n")
+(xdg / ".bunfig.toml").write_text('[install.scopes]\nprivate = "https://private.example/npm/"\n')
+(home / ".cargo").mkdir()
+(home / ".cargo/config.toml").write_text('[source.azure]\nregistry = "https://private.example/cargo/"\n')
+(xdg / "uv").mkdir()
+(xdg / "uv/uv.toml").write_text('[[index]]\nname = "private"\nurl = "https://private.example/simple/"\nexplicit = true\n[[index]]\nurl = "https://pypi.org/simple/"\ndefault = true\n')
+environment = {
+    key: value for key, value in os.environ.items()
+    if not key.startswith(("NPM_CONFIG_", "PIP_", "UV_", "PNPM_", "PDM_", "CARGO_", "COREPACK_"))
 }
+environment.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg), CARGO_HOME=str(home / ".cargo"),
+                   POWERSHELL_TELEMETRY_OPTOUT="1")
+environment.pop("OS", None)
+command = r'''
+$ErrorActionPreference = 'Stop'
+if ($HOME -ne $env:HOME) { throw 'Test HOME was not isolated.' }
+. (Join-Path $env:FEED_TEST_REPOSITORY 'package-feed-proxy.ps1')
+function Get-Command { param($Name, $ErrorAction) }
+$null = Set-1ESPackageFeedProxyConfiguration -Scope User
+'''
+environment["FEED_TEST_REPOSITORY"] = str(repo)
+for attempt in range(2):
+    result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+                            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    if attempt == 0:
+        contents = {path: path.read_bytes() for path in home.rglob("*") if path.is_file() and engine_cache not in path.parents}
+    else:
+        # PowerShell updates its engine caches on every launch.
+        current = {path: path.read_bytes() for path in home.rglob("*") if path.is_file() and engine_cache not in path.parents}
+        changed = [str(path.relative_to(home)) for path in set(contents) | set(current) if contents.get(path) != current.get(path)]
+        assert not changed, "Second run changed files or created backups: " + ", ".join(sorted(changed))
 
-test_work_registry_write_failure_does_not_report_success() {
-    mock_work_tools
-    NPM_WRITE_STATUS=23
-    local status
-    if configure_work_npm_registry; then status=0; else status=$?; fi
-    assert_status 1 "$status" "Nonzero registry write must fail"
-    assert_work_calls $'npm config get registry --location=user\nnpm config set registry https://packagefeedproxy.microsoft.io/npm/ --location=user'
-    assert_eq "1" "${#EVENTS[@]}" "Failed write must not report success"
-    assert_array_contains "fail:Could not configure the 1ES npm feed." EVENTS "Registry write failure must be reported"
+pip = configparser.ConfigParser()
+pip.read(xdg / "pip/pip.conf")
+assert pip["global"]["index-url"] == "https://packagefeedproxy.microsoft.io/pypi/simple/"
+assert pip["global"]["timeout"] == "41"
+assert "npmRegistryServer:" in (home / ".yarnrc.yml").read_text()
+assert "COREPACK_NPM_REGISTRY" in (home / ".zshenv").read_text()
+assert "COREPACK_NPM_REGISTRY" in (xdg / "powershell/profile.ps1").read_text()
+assert "sparse+https://packagefeedproxy.microsoft.io/cargo/index/" in (home / ".cargo/config.toml").read_text()
+assert 'private = "https://private.example/npm/"' in (xdg / ".bunfig.toml").read_text()
+for path in home.rglob("*.Config"):
+    ET.parse(path)
+if tomllib:
+    for path in home.rglob("*.toml"):
+        with path.open("rb") as stream:
+            tomllib.load(stream)
+for path in current:
+    assert path.stat().st_mode & 0o077 == 0, "Generated config/backup permissions are too broad: " + str(path.relative_to(home))
+PY
 }
 
 test_agency_skips_existing_command() {
@@ -1115,14 +1134,10 @@ main() {
         test_verification_executes_github_cli_and_editor_checks_without_standalone_copilot
         test_no_standalone_copilot_management_anywhere_in_script
         test_work_stage_skips_personal_and_runs_work_in_order
-        test_work_stage_stops_before_agency_when_registry_fails
+        test_work_stage_stops_before_agency_when_feed_configuration_fails
         test_work_stage_propagates_agency_failure
-        test_work_registry_sets_user_registry_and_second_run_skips
-        test_work_registry_accepts_existing_registry_without_trailing_slash
-        test_work_registry_fails_when_npm_is_missing
-        test_work_registry_read_failure_does_not_write
-        test_work_registry_rejects_matching_output_from_failed_read
-        test_work_registry_write_failure_does_not_report_success
+        test_work_feeds_require_pwsh_and_propagate_configuration_failure
+        test_mac_feed_files_are_valid_preserved_and_idempotent_without_clients
         test_agency_skips_existing_command
         test_agency_reports_success_when_new_command_is_visible
         test_agency_warns_to_restart_terminal_when_installed_command_is_not_on_path

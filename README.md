@@ -15,7 +15,7 @@ Scripts that (re)install and configure developer tools on a fresh machine. Suppo
 .\altered-carbon.ps1 -Personal
 ```
 
-> **Before resetting:** Save this repository (including `night-owl.omp.json`) and your personal files, SSH/GPG keys, unsynced settings, and recovery information somewhere off this machine. This script reinstalls tools; it is not a data, credential, license, or sign-in backup.
+> **Before resetting:** Save this repository (including `night-owl.omp.json` and `package-feed-proxy.ps1`) and your personal files, SSH/GPG keys, unsynced settings, and recovery information somewhere off this machine. This script reinstalls tools; it is not a data, credential, license, or sign-in backup.
 
 Run the Windows commands above **as Administrator under your own Windows account**, not another administrator's account. A fresh Windows PowerShell 5.1 session can run Phase 1; App Installer (`winget`) and internet access must already be available. If Windows blocks the downloaded script, review it and use `Unblock-File .\altered-carbon.ps1` and a process-scoped execution policy as needed; do not change machine policy.
 
@@ -195,10 +195,10 @@ In addition to core apps:
 
 #### Work Mode Only (`-Work`)
 
-1. Sets the current user's npm registry to the 1ES package feed proxy (`https://packagefeedproxy.microsoft.io/npm/`), only when it differs.
+1. Configures [Microsoft 1ES package-feed defaults](#workstation-package-feeds-1es) for supported Node.js, Python, NuGet/.NET, PowerShell, and Cargo clients. Machine settings run in elevated Phase 1; user settings and repository registration run in non-elevated Phase 2.
 1. Installs Agency through Microsoft's documented InstallTool (`https://aka.ms/InstallTool.ps1`, product `agency`), unless Agency is already installed.
 
-These steps run in non-elevated Phase 2. They do not set HTTP proxy options, copy authentication tokens, or change Personal-mode configuration. Corporate network access and any required authentication must already be available; failures stop with guidance to retry Phase 2.
+Agency runs in non-elevated Phase 2, after feed configuration succeeds. These steps do not set HTTP proxy options, copy authentication tokens, or change Personal-mode configuration. Corporate network access and any required authentication must already be available; required configuration failures stop setup with per-client guidance.
 
 #### Configuration Applied
 
@@ -279,10 +279,10 @@ Setup no longer changes the **Run as different user** Start-menu policy or remov
 
 Work mode includes all personal apps plus:
 
-1. The current user's npm registry set to the 1ES package feed proxy (`https://packagefeedproxy.microsoft.io/npm/`), only when it differs.
+1. The current user's [Microsoft 1ES package-feed defaults](#workstation-package-feeds-1es) for supported Node.js, Python, NuGet/.NET, PowerShell, and Cargo clients. PowerShell 7 runs the shared native-format configuration helper; pip and the other clients need not already be installed.
 1. Agency installed through Microsoft's documented InstallTool (`https://aka.ms/InstallTool.sh`, product `agency`), unless already installed.
 
-These Work-only steps do not set HTTP proxy options or copy authentication tokens. Corporate network access and any required authentication must already be available. Personal runs do not configure the work feed or install Agency.
+These Work-only steps do not set HTTP proxy options, disable TLS verification, or copy authentication tokens. Corporate network access and any required authentication must already be available. Personal runs do not configure the work feeds or install Agency, and do not undo settings from an earlier Work run.
 
 #### Configuration Applied
 
@@ -315,6 +315,60 @@ If you already have content in your existing `$PROFILE`, the script will migrate
 > **Note:** You may need to restart your PowerShell session for the new `PSModulePath` to take effect everywhere.
 
 ## Package Managers
+
+### Workstation package feeds (1ES)
+
+`Set-1ESPackageFeedProxy` integrates corporate workstation configuration into the existing Windows phases. `package-feed-proxy.ps1` contains shared native-format file helpers used by that function and macOS Work setup, not a separate provisioning framework. Keep it alongside both bootstrap scripts. **These defaults are not for CI/CD runners.** Personal mode does not apply or undo them.
+
+| Ecosystem | Microsoft CFS endpoint |
+|---|---|
+| npm, pnpm, Yarn, Corepack, Bun | `https://packagefeedproxy.microsoft.io/npm/` |
+| pip/pipx, uv, PDM | `https://packagefeedproxy.microsoft.io/pypi/simple/` |
+| NuGet.exe, .NET CLI, Visual Studio | `https://packagefeedproxy.microsoft.io/nuget/v3/index.json` |
+| PowerShellGet 2.x | `https://packagefeedproxy.microsoft.io/powershell/v2` |
+| PSResourceGet | `https://packagefeedproxy.microsoft.io/powershell/v3/index.json` |
+| Cargo crates.io replacement | `sparse+https://packagefeedproxy.microsoft.io/cargo/index/` |
+
+| Client | Windows configuration | macOS configuration |
+|---|---|---|
+| npm | Machine/process `NPM_CONFIG_GLOBALCONFIG` selections and npm's reported global path; `%ProgramData%\Microsoft\PackageFeedProxy\npmrc` plus a persistent selection if npm is absent. Phase 2 also prepares the selected user npmrc. | Selected `NPM_CONFIG_USERCONFIG`, otherwise `~/.npmrc` |
+| pnpm | Selected `PNPM_CONFIG_HOME`/`XDG_CONFIG_HOME`, otherwise `%LOCALAPPDATA%\pnpm\config`; legacy `rc` and current `auth.ini` defaults are prepared, and the installed client's global configuration command handles version-specific storage. | Selected config home, otherwise `~/Library/Preferences/pnpm`, with the same version-aware defaults |
+| Yarn Classic / Modern | `~/.yarnrc` / `~/.yarnrc.yml` | Same user files |
+| Corepack | Machine and user `COREPACK_NPM_REGISTRY`, refreshed for the setup process | `COREPACK_NPM_REGISTRY` in `~/.zshenv` and the user PowerShell all-hosts profile; also exported in the current setup process |
+| Bun | `~/.bunfig.toml`, or the absolute `XDG_CONFIG_HOME` selection | Same selection |
+| pip / pipx | `%ProgramData%\pip\pip.ini`, plus current-user pip configuration | `${XDG_CONFIG_HOME:-~/.config}/pip/pip.conf`; existing legacy and `~/Library/Application Support/pip/pip.conf` files are reconciled |
+| uv | `%ProgramData%\uv\uv.toml` and `%APPDATA%\uv\uv.toml` | `${XDG_CONFIG_HOME:-~/.config}/uv/uv.toml` |
+| PDM | `%ProgramData%\pdm\pdm\config.toml` and `%LOCALAPPDATA%\pdm\pdm\config.toml` | `~/Library/Application Support/pdm/config.toml` |
+| NuGet | `%ProgramFiles(x86)%\NuGet\Config\99-Microsoft.PackageFeedProxy.Config` and `%APPDATA%\NuGet\NuGet.Config` | Both .NET's `~/.nuget/NuGet/NuGet.Config` and Mono/NuGet.exe's `${XDG_CONFIG_HOME:-~/.config}/NuGet/NuGet.Config` |
+| Cargo | `${CARGO_HOME:-~/.cargo}/config` when the legacy file exists, otherwise `config.toml` | Same selection |
+
+The Node.js clients change only their unscoped default registry. Scoped registries, credentials, CA settings, and unrelated configuration are retained. Python replaces direct public PyPI `index-url`/`extra-index-url` values in managed pip files while keeping private indexes. pipx inherits pip's configuration; uv is configured separately. uv's compatibility `index-url` spelling works with older clients; an existing modern default-index table is updated instead, without adding a second default. Existing private Python defaults and Cargo replacements are preserved and reported for review.
+
+NuGet configuration adds a named protocol-v3 source, disables effective public source names, and preserves private feeds, credentials, `<clear />`, and unrelated XML. Existing public-source package-mapping patterns are also made available to the proxy; private patterns are not broadened. Public audit-source URLs in the managed file are redirected to the same NuGet endpoint. Additional configuration files are inspected, not rewritten. Project-specific mappings or inherited settings can still need review.
+
+PowerShell clients are registered independently using their supported cmdlets. The managed repository is `azure-powershell`; PSResourceGet receives priority 0. Public PSGallery registrations are removed so implicit searches do not continue contacting the public gallery. Custom/MAR registrations and trust settings are retained. Module installation uses the explicitly selected repository. Script discovery uses the same v2 feed with a trailing slash; script availability depends on the feed. Native repository stores are not hand-edited.
+
+On Windows, User scope also configures the same user's distinct Windows PowerShell 5.1 store when its executable, PowerShellGet 2.x, and NuGet provider are already available. Missing or unsupported clients are reported without installing providers or modules; identity/profile mismatches and registration failures terminate.
+
+Existing files are backed up beside the originals as `*.1es-backup-<id>` before atomic replacement. Backups can contain credentials: keep them protected and review before sharing. Correct files are not rewritten. Linked files, duplicate TOML/YAML keys, multiline TOML strings, inline authenticated Bun registries, and other ambiguous forms fail visibly for a manual merge rather than being destructively flattened. A client failure does not hide other results; setup attempts the remaining clients, reports failures, and then terminates. Retrying after a partial failure is supported.
+
+Client availability and effective-setting inspection are reported separately from file publication. Installed npm, pnpm, Yarn, pip, PDM, NuGet, and uv are inspected without installing packages. Corepack network downloads are disabled during inspection. Where a reliable inspection interface is unavailable, the configured file is the validation surface. Defaults are still prepared for absent clients. Network/package availability is **not** proven by a configuration check.
+
+Preview the shared file changes without provisioning applications or writing configuration:
+
+```powershell
+pwsh -NoProfile -File ./package-feed-proxy.ps1 -Configure -Scope User -WhatIf
+# Windows elevated machine-scope preview:
+pwsh -NoProfile -File ./package-feed-proxy.ps1 -Configure -Scope Machine -WhatIf
+```
+
+The preview covers file/environment configuration, not the bootstrap's application installs or PowerShell repository registration. Use `-Verbose` for diagnostic categories without printing configuration values.
+
+**Manual and policy-specific work:** Poetry, Pipenv, Hatch, project source definitions, embedded runtimes, explicit download URLs, and lockfile URLs may need repository-specific configuration. Environment/CLI/virtual-environment settings can override user or machine defaults; inspection warns without deleting overrides. No repositories or lockfiles are rewritten. Maven/Gradle, Go, Conda, Chocolatey, WinGet, Homebrew, Docker/container registries, and RubyGems are not redirected to invented endpoints.
+
+Machine settings benefit new Windows profiles, but do not populate user-only settings retroactively: run the normal user phase for each intended account. Setup never guesses another user's identity, configures SYSTEM's user profile, or copies credentials into Default User. Restart terminals/apps, or sign out and back in, to pick up persistent environment changes.
+
+This configures clients; it does not change MDM/MDE policy, disable TLS verification, add security exclusions, bypass CFS screening, or establish which domains your tenant has blocked. Correlate remaining requests with MDE block events (device, time, destination host, initiating process) and the assigned policy before changing further clients. Public feed examples or successful index access are not evidence of your device's effective block list.
 
 The [GitHub Copilot desktop app](https://github.com/github/app#install) is installed through the verified [Microsoft Store product](https://apps.microsoft.com/detail/xpdck2l0r6v76j) on Windows (`winget install --id XPDCK2L0R6V76J --exact --source msstore`) and the [Homebrew cask](https://formulae.brew.sh/cask/github-copilot-app) on macOS (`brew install --cask github-copilot-app`). These packages select the appropriate architecture. Existing user/system Windows uninstall registrations must match both the desktop product name and GitHub publisher for verification; the CLI alone does not satisfy it. macOS checks the `GitHub Copilot.app` bundle. Sign-in remains manual. Skip with `-SkipPackages 'XPDCK2L0R6V76J'` or `--skip github-copilot-app`.
 
